@@ -150,7 +150,7 @@ static void ToggleClear(void) {
         gTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
                                                    repeats:YES
                                                      block:^(NSTimer *t) {
-            if (gCleared) ApplyClear();
+            @try { if (gCleared) ApplyClear(); } @catch (NSException *e) {}
         }];
     } else {
         [gTimer invalidate];
@@ -179,7 +179,9 @@ static UILabel *PanelLabel(NSString *text, CGFloat y, CGFloat w) {
 }
 
 @implementation DCSController
-- (void)tap:(UIButton *)sender { ToggleClear(); }
+- (void)tap:(UIButton *)sender {
+    @try { ToggleClear(); } @catch (NSException *e) { NSLog(@"[DCS] tap %@", e); }
+}
 - (void)pan:(UIPanGestureRecognizer *)g {
     UIView *v = g.view;
     CGPoint t = [g translationInView:v.superview];
@@ -321,10 +323,14 @@ static void InstallButton(void) {
 
 static void (*orig_viewDidAppear)(id, SEL, BOOL);
 static void swizzled_viewDidAppear(id self, SEL _cmd, BOOL animated) {
-    orig_viewDidAppear(self, _cmd, animated);
+    if (orig_viewDidAppear) orig_viewDidAppear(self, _cmd, animated);
     dispatch_async(dispatch_get_main_queue(), ^{
-        InstallButton();
-        if (gCleared) ApplyClear();
+        @try {
+            InstallButton();
+            if (gCleared) ApplyClear();
+        } @catch (NSException *e) {
+            NSLog(@"[DCS] viewDidAppear %@", e);
+        }
     });
 }
 
@@ -333,12 +339,22 @@ static void DouyinClearScreenInit(void) {
     // 只在抖音宿主里生效（含改后缀的自签包：com.ss.iphone.ugc.Aweme*）
     NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"";
     if (![bid hasPrefix:@"com.ss.iphone.ugc.Aweme"]) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+    // 延迟到抖音主界面稳定后再初始化，避免启动期注入闪退
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        Method m = class_getInstanceMethod([UIViewController class],
-                                           @selector(viewDidAppear:));
-        orig_viewDidAppear = (void *)method_getImplementation(m);
-        method_setImplementation(m, (IMP)swizzled_viewDidAppear);
-        InstallButton();
+        @try {
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                Method m = class_getInstanceMethod([UIViewController class],
+                                                   @selector(viewDidAppear:));
+                if (m) {
+                    orig_viewDidAppear = (void *)method_getImplementation(m);
+                    method_setImplementation(m, (IMP)swizzled_viewDidAppear);
+                }
+            });
+            InstallButton();
+        } @catch (NSException *e) {
+            NSLog(@"[DCS] init %@", e);
+        }
     });
 }
