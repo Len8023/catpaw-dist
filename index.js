@@ -442,6 +442,9 @@ async function handle(req, res) {
   const u = new URL(req.url, 'http://127.0.0.1');
   const path = u.pathname.replace(/\/+$/, '') || '/';
 
+  if (req.method === 'GET' && path === '/check') {
+    return sendJson(res, { run: true });
+  }
   if (req.method === 'GET' && path === '/full-config') {
     return sendJson(res, {
       video: { sites: SITES },
