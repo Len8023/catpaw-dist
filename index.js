@@ -445,14 +445,23 @@ async function handle(req, res) {
   if (req.method === 'GET' && path === '/check') {
     return sendJson(res, { run: true });
   }
-  if (req.method === 'GET' && path === '/full-config') {
+  if (
+    req.method === 'GET' &&
+    (path === '/full-config' || path === '/config')
+  ) {
+    const base = `http://127.0.0.1:${port}`;
     return sendJson(res, {
-      video: { sites: SITES },
+      video: {
+        sites: SITES,
+        danmuSearchUrl: `${base}/website/danmu/fe`,
+        homePageUrl: `${base}/homepage`,
+        searchSuggestionUrl: `${base}/search-suggest`,
+      },
       read: { sites: [] },
       comic: { sites: [] },
       music: { sites: [] },
       pan: { sites: [] },
-      sites: SITES,
+      color: Array.isArray(CONFIG.color) ? CONFIG.color : [],
     });
   }
   if (req.method === 'GET' && (path === '/website' || path.startsWith('/website/'))) {
@@ -464,11 +473,14 @@ async function handle(req, res) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(html);
   }
-  if (req.method === 'GET' && path === '/config') {
-    return sendJson(res, { code: 0, data: { sites: SITES } });
-  }
   if (req.method === 'GET' && path === '/') {
     return sendJson(res, { code: 0, name: '花卷源', sites: SITES });
+  }
+  if (req.method === 'GET' && path === '/search-suggest') {
+    return sendJson(res, []);
+  }
+  if (req.method === 'GET' && path === '/homepage') {
+    return sendJson(res, { code: 0, data: {} });
   }
 
   const proxyMatch = path.match(/^\/spider\/huajuan\/3\/proxy\/quark\/(.+)$/);
