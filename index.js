@@ -443,7 +443,23 @@ async function handle(req, res) {
   const path = u.pathname.replace(/\/+$/, '') || '/';
 
   if (req.method === 'GET' && path === '/full-config') {
-    return sendJson(res, { video: { sites: SITES }, sites: SITES });
+    return sendJson(res, {
+      video: { sites: SITES },
+      read: { sites: [] },
+      comic: { sites: [] },
+      music: { sites: [] },
+      pan: { sites: [] },
+      sites: SITES,
+    });
+  }
+  if (req.method === 'GET' && (path === '/website' || path.startsWith('/website/'))) {
+    const html =
+      '<!doctype html><meta charset="utf-8"><title>花卷源配置</title>' +
+      '<body style="font-family:sans-serif;padding:24px">' +
+      '<h2>花卷源</h2><p>自写源，无需配置。夸克播放需要登录 cookie，' +
+      '请在播放器配置中填入 pans.quark.cookie。</p></body>';
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(html);
   }
   if (req.method === 'GET' && path === '/config') {
     return sendJson(res, { code: 0, data: { sites: SITES } });
@@ -499,15 +515,30 @@ async function handle(req, res) {
 }
 
 async function start(config) {
-  CONFIG = config && typeof config === 'object' ? config : {};
+  CONFIG =
+    config && typeof config === 'object'
+      ? config.default && typeof config.default === 'object'
+        ? { ...config, ...config.default }
+        : config
+      : {};
   if (server) return server;
-  server = http.createServer((req, res) => {
+  const handler = (req, res) => {
     handle(req, res).catch((err) => {
       try {
         sendJson(res, { code: 1, msg: String(err) }, 500);
       } catch (_) {}
     });
-  });
+  };
+  // 播放器会注入 catServerFactory，用它建服务器才能被播放器接管/探测；
+  // 独立运行时退回 Node 内置 http。
+  const factory =
+    typeof globalThis.catServerFactory === 'function'
+      ? globalThis.catServerFactory
+      : null;
+  server = factory ? factory(handler) : http.createServer(handler);
+  if (typeof globalThis.messageToDart === 'function') {
+    server.messageToDart = globalThis.messageToDart;
+  }
   const origAddress = server.address.bind(server);
   server.address = () => {
     const a = origAddress() || { port };
@@ -544,7 +575,16 @@ async function stop() {
   await new Promise((resolve) => s.close(() => resolve()));
 }
 
-module.exports = { start, stop };
+function registerCatpawLogRoutes() {}
+function _installEmbeddedProfileReadOverlay() {}
+
+module.exports = {
+  start,
+  stop,
+  registerCatpawLogRoutes,
+  _installEmbeddedProfileReadOverlay,
+};
+module.exports.default = module.exports;
 
 if (require.main === module) {
   start({}).then(() => console.log('[huajuan] standalone mode'));

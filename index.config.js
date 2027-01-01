@@ -5,9 +5,11 @@
  * 注意：本文件若放在公开仓库，切勿填真实 cookie；
  * 优先在播放器里配置，或用环境变量 QUARK_COOKIE。
  */
-module.exports = {
+const config = {
   pans: {
     quark: { cookie: '' },
     baidu: { cookie: '' },
   },
 };
+module.exports = config;
+module.exports.default = config;
