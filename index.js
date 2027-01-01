@@ -433,7 +433,7 @@ async function play(body, req) {
     return {
       parse: 0,
       url: '',
-      msg: '夸克播放需要登录 cookie：在配置 pans.quark.cookie 里填入后再试',
+      msg: '夸克播放需要登录 cookie：到「设」配置里填入夸克 cookie 后再试',
     };
   }
   if (/^https?:\/\//.test(id)) return { parse: 1, url: id, header: {} };
@@ -444,14 +444,62 @@ async function play(body, req) {
 const SITES = [
   {
     key: 'nodejs_huajuan',
-    name: '花卷',
+    name: '「盘」花卷',
     type: 3,
     api: '/spider/huajuan/3',
     searchable: 1,
     quickSearch: 1,
     filterable: 0,
   },
+  {
+    key: 'nodejs_baseset',
+    name: '「设」配置',
+    type: 3,
+    api: '/spider/baseset/3',
+    searchable: 0,
+    quickSearch: 0,
+    filterable: 0,
+  },
 ];
+
+/* ---------------- 用户配置（cookie 等）持久化 ---------------- */
+const fs = require('node:fs');
+const pathMod = require('node:path');
+function configFile() {
+  const dir = process.env.NODE_PATH || '.';
+  return pathMod.join(dir, 'huajuan-config.json');
+}
+function loadUserConfig() {
+  try {
+    const data = JSON.parse(fs.readFileSync(configFile(), 'utf8'));
+    if (data && typeof data === 'object') {
+      CONFIG.pans = CONFIG.pans || {};
+      if (data.quarkCookie) {
+        CONFIG.pans.quark = { ...(CONFIG.pans.quark || {}), cookie: data.quarkCookie };
+      }
+      if (data.baiduCookie) {
+        CONFIG.pans.baidu = { ...(CONFIG.pans.baidu || {}), cookie: data.baiduCookie };
+      }
+    }
+  } catch (_) {}
+}
+function saveUserConfig() {
+  const data = {
+    quarkCookie: (CONFIG.pans && CONFIG.pans.quark && CONFIG.pans.quark.cookie) || '',
+    baiduCookie: (CONFIG.pans && CONFIG.pans.baidu && CONFIG.pans.baidu.cookie) || '',
+  };
+  try {
+    fs.writeFileSync(configFile(), JSON.stringify(data, null, 2));
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+function cookieStatus(name) {
+  const c =
+    (CONFIG.pans && CONFIG.pans[name] && CONFIG.pans[name].cookie) || '';
+  return c ? `已填写（${c.length} 字符）` : '未填写';
+}
 
 function sendJson(res, obj, status = 200) {
   const data = Buffer.from(JSON.stringify(obj));
@@ -490,13 +538,78 @@ async function handle(req, res) {
     });
   }
   if (req.method === 'GET' && (path === '/website' || path.startsWith('/website/'))) {
-    const html =
-      '<!doctype html><meta charset="utf-8"><title>花卷源配置</title>' +
-      '<body style="font-family:sans-serif;padding:24px">' +
-      '<h2>花卷源</h2><p>自写源，无需配置。夸克播放需要登录 cookie，' +
-      '请在播放器配置中填入 pans.quark.cookie。</p></body>';
+    const html = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>花卷源配置</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:0;padding:20px;background:#111318;color:#e2e2e9}
+h2{margin:0 0 4px}.sub{color:#9aa0a6;font-size:13px;margin-bottom:20px}
+label{display:block;margin:18px 0 6px;font-size:14px}
+.st{color:#a8c7fa;font-size:12px;margin-left:8px}
+textarea{width:100%;box-sizing:border-box;min-height:88px;border-radius:10px;border:1px solid #44474f;background:#1c1e24;color:#e2e2e9;padding:10px;font-size:13px}
+button{margin-top:22px;width:100%;padding:13px;border:0;border-radius:10px;background:#0b57d0;color:#fff;font-size:16px}
+#msg{margin-top:14px;font-size:14px;color:#c4eed0}
+.tip{color:#9aa0a6;font-size:12px;line-height:1.6;margin-top:16px}
+</style></head><body>
+<h2>花卷源配置</h2>
+<div class="sub">填入网盘登录 cookie 后，详情页的夸克/百度文件才能播放。cookie 只保存在本机，不上传。</div>
+<label>夸克 cookie<span class="st">${cookieStatus('quark')}</span></label>
+<textarea id="quark" placeholder="粘贴夸克网盘登录 cookie（pan.quark.cn 登录后从浏览器复制）"></textarea>
+<label>百度 cookie<span class="st">${cookieStatus('baidu')}</span></label>
+<textarea id="baidu" placeholder="粘贴百度网盘登录 cookie（可选）"></textarea>
+<button onclick="save()">保存</button>
+<div id="msg"></div>
+<div class="tip">说明：留空保存不会清除已填的 cookie；要清除请填入单个空格后保存。保存后回到播放器，重新进入详情页即可。</div>
+<script>
+async function save(){
+  const body={quarkCookie:document.getElementById('quark').value,baiduCookie:document.getElementById('baidu').value};
+  const r=await fetch('/website/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({}));
+  document.getElementById('msg').textContent=j.msg||'保存失败';
+  if(j.ok) setTimeout(()=>location.reload(),800);
+}
+</script></body></html>`;
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(html);
+  }
+  if (req.method === 'POST' && path === '/website/save') {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    let body = {};
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    } catch (_) {}
+    CONFIG.pans = CONFIG.pans || {};
+    const apply = (name, val) => {
+      if (typeof val !== 'string' || val === '') return;
+      const v = val.trim();
+      CONFIG.pans[name] = { ...(CONFIG.pans[name] || {}), cookie: v };
+    };
+    apply('quark', body.quarkCookie);
+    apply('baidu', body.baiduCookie);
+    const persisted = saveUserConfig();
+    return sendJson(res, {
+      ok: true,
+      msg: persisted
+        ? '已保存，重新进入详情页即可播放'
+        : '已保存到内存（本机文件写入失败，重启后需重填）',
+    });
+  }
+  const basesetMatch = path.match(/^\/spider\/baseset\/3\/(\w+)$/);
+  if (req.method === 'POST' && basesetMatch) {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const action = basesetMatch[1];
+    if (action === 'init') return sendJson(res, {});
+    if (action === 'home' || action === 'homeVod') {
+      const host = req.headers.host || `127.0.0.1:${port}`;
+      return sendJson(res, {
+        class: [{ type_id: 'setting', type_name: `http://${host}/website` }],
+        list: [],
+      });
+    }
+    return sendJson(res, {});
   }
   if (req.method === 'GET' && path === '/') {
     return sendJson(res, { code: 0, name: '花卷源', sites: SITES });
@@ -561,6 +674,7 @@ async function start(config) {
         ? { ...config, ...config.default }
         : config
       : {};
+  loadUserConfig();
   if (server) return server;
   const handler = (req, res) => {
     handle(req, res).catch((err) => {
