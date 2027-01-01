@@ -1,0 +1,37 @@
+name: build-dylib
+on:
+  push:
+    paths:
+      - 'douyin-clear-screen/**'
+      - '.github/workflows/build-dylib.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun -sdk iphoneos clang \
+            -arch arm64 -arch arm64e \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -dynamiclib \
+            -framework UIKit -framework AVFoundation -framework QuartzCore -framework Foundation \
+            douyin-clear-screen/Tweak.m \
+            -o douyin-clear-screen/DouyinClearScreen.dylib
+          codesign -f -s - douyin-clear-screen/DouyinClearScreen.dylib
+          file douyin-clear-screen/DouyinClearScreen.dylib
+          otool -L douyin-clear-screen/DouyinClearScreen.dylib
+          ls -la douyin-clear-screen/
+      - name: Commit dylib back
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add douyin-clear-screen/DouyinClearScreen.dylib
+          git commit -m "Build DouyinClearScreen.dylib" || echo "no change"
+          git push
