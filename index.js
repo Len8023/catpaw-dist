@@ -17,7 +17,32 @@
  */
 const http = require('node:http');
 const https = require('node:https');
+const os = require('node:os');
 const { URL } = require('node:url');
+
+function lanIp() {
+  const envIp = String(
+    process.env.CATPAW_HOST_IP || process.env.HOST_IP || ''
+  ).trim();
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(envIp)) return envIp;
+  try {
+    const ifaces = os.networkInterfaces() || {};
+    for (const list of Object.values(ifaces)) {
+      for (const c of list || []) {
+        if (
+          c &&
+          !c.internal &&
+          (c.family === 'IPv4' || c.family === 4) &&
+          c.address &&
+          !c.address.startsWith('169.254.')
+        ) {
+          return c.address;
+        }
+      }
+    }
+  } catch (_) {}
+  return '127.0.0.1';
+}
 
 const HOST = 'https://www.hjzhencai.top';
 const UA =
@@ -551,9 +576,35 @@ async function start(config) {
       ? globalThis.catServerFactory
       : null;
   server = factory ? factory(handler) : http.createServer(handler);
-  if (typeof globalThis.messageToDart === 'function') {
-    server.messageToDart = globalThis.messageToDart;
-  }
+  // 与参考实现一致：messageToDart 通过播放器 Dart 服务器端口发 /msg
+  const messageToDart = async (msg) => {
+    try {
+      if (typeof globalThis.catDartServerPort !== 'function') return null;
+      const p = globalThis.catDartServerPort();
+      if (!p) return null;
+      const r = await request(`http://127.0.0.1:${p}/msg`, {
+        method: 'POST',
+        body: JSON.stringify(msg),
+        headers: { 'Content-Type': 'application/json' },
+        timeout: 5000,
+      });
+      const text = r.body.toString('utf8');
+      try {
+        return JSON.parse(text);
+      } catch (_) {
+        return text;
+      }
+    } catch (err) {
+      console.error(err);
+      return null;
+    }
+  };
+  globalThis.messageToDart = messageToDart;
+  try {
+    server.messageToDart = messageToDart;
+  } catch (_) {}
+  // 启动握手（不阻塞监听）
+  messageToDart({ action: 'queryProfile' }).catch(() => {});
   try {
     const origAddress =
       typeof server.address === 'function' ? server.address.bind(server) : null;
@@ -566,7 +617,7 @@ async function start(config) {
       return {
         ...(a || {}),
         port: p,
-        url: `http://127.0.0.1:${p}`,
+        url: `http://${lanIp()}:${p}`,
         dynamic: 'js2p://_WEB_',
       };
     };
