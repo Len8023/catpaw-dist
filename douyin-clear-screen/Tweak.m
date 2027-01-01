@@ -1,4 +1,4 @@
-// DouyinClearScreen — 抖音清屏插件
+// DouyinClearScreen — 抖音清屏插件（适配抖音 41.7.2，iOS 15+，arm64/arm64e）
 // 功能：悬浮「清屏」按钮，点一下隐藏所有文字/UI 只留视频，再点恢复。
 //       按钮可拖动；长按按钮打开设置：大小、透明度、自定义图片。
 //       设置保存在本机（NSUserDefaults + Documents），重启不丢。
@@ -330,6 +330,9 @@ static void swizzled_viewDidAppear(id self, SEL _cmd, BOOL animated) {
 
 __attribute__((constructor))
 static void DouyinClearScreenInit(void) {
+    // 只在抖音宿主里生效（含改后缀的自签包：com.ss.iphone.ugc.Aweme*）
+    NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"";
+    if (![bid hasPrefix:@"com.ss.iphone.ugc.Aweme"]) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         Method m = class_getInstanceMethod([UIViewController class],
