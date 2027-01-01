@@ -440,6 +440,277 @@ async function play(body, req) {
   return { parse: 0, url: '', msg: '没有可播放地址' };
 }
 
+/* ---------------- 二维码生成（byte 模式，纠错等级 M，版本 1-10） ---------------- */
+const zlib = require('node:zlib');
+const QR_EC_M = [
+  null,
+  { ec: 10, g: [[1, 16]] },
+  { ec: 16, g: [[1, 28]] },
+  { ec: 26, g: [[1, 44]] },
+  { ec: 18, g: [[2, 32]] },
+  { ec: 24, g: [[2, 43]] },
+  { ec: 16, g: [[4, 27]] },
+  { ec: 18, g: [[4, 31]] },
+  { ec: 22, g: [[2, 38], [2, 39]] },
+  { ec: 22, g: [[3, 36], [2, 37]] },
+  { ec: 26, g: [[4, 43], [1, 44]] },
+];
+const QR_ALIGN = [
+  null, [], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34],
+  [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50],
+];
+const QR_REMAINDER = [0, 0, 7, 7, 7, 7, 0, 0, 0, 0, 0];
+const GF_EXP = new Array(512);
+const GF_LOG = new Array(256);
+{
+  let x = 1;
+  for (let i = 0; i < 255; i++) {
+    GF_EXP[i] = x;
+    GF_LOG[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255];
+}
+function gfMul(a, b) {
+  return a && b ? GF_EXP[GF_LOG[a] + GF_LOG[b]] : 0;
+}
+function rsGenerator(deg) {
+  let poly = [1];
+  for (let i = 0; i < deg; i++) {
+    const next = new Array(poly.length + 1).fill(0);
+    for (let j = 0; j < poly.length; j++) {
+      next[j] ^= gfMul(poly[j], GF_EXP[i]);
+      next[j + 1] ^= poly[j];
+    }
+    poly = next;
+  }
+  return poly; // 低次在前
+}
+function rsRemainder(data, gen) {
+  const deg = gen.length - 1;
+  const res = new Array(deg).fill(0);
+  for (const b of data) {
+    const factor = b ^ res.shift();
+    res.push(0);
+    for (let i = 0; i < deg; i++) {
+      res[i] ^= gfMul(gen[deg - 1 - i], factor);
+    }
+  }
+  return res;
+}
+function qrMatrix(text) {
+  const bytes = [...Buffer.from(text, 'utf8')];
+  let version = 0;
+  let spec = null;
+  for (let v = 1; v <= 10; v++) {
+    const s = QR_EC_M[v];
+    const dataCw = s.g.reduce((a, [n, d]) => a + n * d, 0);
+    const lenBits = v <= 9 ? 8 : 16;
+    if (4 + lenBits + bytes.length * 8 <= dataCw * 8) {
+      version = v;
+      spec = s;
+      break;
+    }
+  }
+  if (!version) throw new Error('二维码内容太长');
+  const dataCwTotal = spec.g.reduce((a, [n, d]) => a + n * d, 0);
+  // 位流
+  const bits = [];
+  const push = (val, len) => {
+    for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1);
+  };
+  push(0b0100, 4);
+  push(bytes.length, version <= 9 ? 8 : 16);
+  for (const b of bytes) push(b, 8);
+  const cap = dataCwTotal * 8;
+  push(0, Math.min(4, cap - bits.length));
+  while (bits.length % 8) bits.push(0);
+  const data = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    data.push(bits.slice(i, i + 8).reduce((a, b) => (a << 1) | b, 0));
+  }
+  for (let i = 0; data.length < dataCwTotal; i++) {
+    data.push(i % 2 ? 0x11 : 0xec);
+  }
+  // 分块 + 纠错 + 交织
+  const blocks = [];
+  let off = 0;
+  const gen = rsGenerator(spec.ec);
+  for (const [count, dcw] of spec.g) {
+    for (let i = 0; i < count; i++) {
+      const block = data.slice(off, off + dcw);
+      off += dcw;
+      blocks.push({ data: block, ec: rsRemainder(block, gen) });
+    }
+  }
+  const finalBits = [];
+  const maxData = Math.max(...blocks.map((b) => b.data.length));
+  for (let i = 0; i < maxData; i++) {
+    for (const b of blocks) if (i < b.data.length) pushByte(finalBits, b.data[i]);
+  }
+  for (let i = 0; i < spec.ec; i++) {
+    for (const b of blocks) pushByte(finalBits, b.ec[i]);
+  }
+  for (let i = 0; i < QR_REMAINDER[version]; i++) finalBits.push(0);
+
+  const size = version * 4 + 17;
+  const mod = Array.from({ length: size }, () => new Array(size).fill(null));
+  const set = (x, y, v) => {
+    if (x >= 0 && x < size && y >= 0 && y < size) mod[y][x] = v;
+  };
+  const finder = (x0, y0) => {
+    for (let dy = -1; dy <= 7; dy++) {
+      for (let dx = -1; dx <= 7; dx++) {
+        const x = x0 + dx;
+        const y = y0 + dy;
+        if (x < 0 || x >= size || y < 0 || y >= size) continue;
+        const inOuter = dx >= 0 && dx <= 6 && dy >= 0 && dy <= 6;
+        const ring = inOuter && (dx === 0 || dx === 6 || dy === 0 || dy === 6);
+        const core = dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4;
+        mod[y][x] = ring || core ? 1 : 0;
+      }
+    }
+  };
+  finder(0, 0);
+  finder(size - 7, 0);
+  finder(0, size - 7);
+  // 对齐图案
+  const centers = QR_ALIGN[version];
+  for (const cy of centers) {
+    for (const cx of centers) {
+      if (
+        (cx === centers[0] && cy === centers[0]) ||
+        (cx === centers[centers.length - 1] && cy === centers[0]) ||
+        (cx === centers[0] && cy === centers[centers.length - 1])
+      ) {
+        continue;
+      }
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          mod[cy + dy][cx + dx] =
+            Math.max(Math.abs(dx), Math.abs(dy)) === 1 ? 0 : 1;
+        }
+      }
+    }
+  }
+  // 时序
+  for (let i = 8; i < size - 8; i++) {
+    if (mod[6][i] === null) mod[6][i] = i % 2 === 0 ? 1 : 0;
+    if (mod[i][6] === null) mod[i][6] = i % 2 === 0 ? 1 : 0;
+  }
+  // 暗模块 + 格式信息预留
+  set(8, size - 8, 1);
+  for (let i = 0; i < 9; i++) {
+    if (mod[8][i] === null) mod[8][i] = 0;
+    if (mod[i][8] === null) mod[i][8] = 0;
+  }
+  for (let i = 0; i < 8; i++) {
+    if (mod[8][size - 1 - i] === null) mod[8][size - 1 - i] = 0;
+    if (mod[size - 1 - i][8] === null) mod[size - 1 - i][8] = 0;
+  }
+  // 版本信息（>=7）
+  if (version >= 7) {
+    let rem = version;
+    for (let i = 0; i < 12; i++) {
+      rem = (rem << 1) ^ (((rem >> 11) & 1) * 0x1f25);
+    }
+    const vbits = (version << 12) | (rem & 0xfff);
+    for (let i = 0; i < 18; i++) {
+      const bit = (vbits >> i) & 1;
+      mod[Math.floor(i / 3)][size - 11 + (i % 3)] = bit;
+      mod[size - 11 + (i % 3)][Math.floor(i / 3)] = bit;
+    }
+  }
+  // 数据填充（掩码 0: (r+c)%2==0）
+  let bitIdx = 0;
+  let upward = true;
+  for (let col = size - 1; col > 0; col -= 2) {
+    if (col === 6) col = 5;
+    for (let i = 0; i < size; i++) {
+      const row = upward ? size - 1 - i : i;
+      for (const c of [col, col - 1]) {
+        if (mod[row][c] === null) {
+          let bit = bitIdx < finalBits.length ? finalBits[bitIdx++] : 0;
+          if ((row + c) % 2 === 0) bit ^= 1;
+          mod[row][c] = bit;
+        }
+      }
+    }
+    upward = !upward;
+  }
+  // 格式信息：EC M = 00，掩码 0
+  const fmtData = (0b00 << 3) | 0;
+  let frem = fmtData;
+  for (let i = 0; i < 10; i++) {
+    frem = (frem << 1) ^ (((frem >> 9) & 1) * 0x537);
+  }
+  const fmt = ((fmtData << 10) | (frem & 0x3ff)) ^ 0x5412;
+  const fmtBit = (i) => (fmt >> i) & 1;
+  for (let i = 0; i < 6; i++) mod[i][8] = fmtBit(i);
+  mod[7][8] = fmtBit(6);
+  mod[8][8] = fmtBit(7);
+  mod[8][7] = fmtBit(8);
+  for (let i = 9; i < 15; i++) mod[8][14 - i] = fmtBit(i);
+  for (let i = 0; i < 8; i++) mod[8][size - 1 - i] = fmtBit(i);
+  for (let i = 8; i < 15; i++) mod[size - 15 + i][8] = fmtBit(i);
+  set(8, size - 8, 1);
+  return mod;
+}
+function pushByte(arr, b) {
+  for (let i = 7; i >= 0; i--) arr.push((b >> i) & 1);
+}
+function qrPng(text, scale = 8, border = 2) {
+  const mod = qrMatrix(text);
+  const size = mod.length;
+  const dim = (size + border * 2) * scale;
+  const raw = Buffer.alloc(dim * (dim + 1));
+  for (let y = 0; y < dim; y++) {
+    const rowOff = y * (dim + 1);
+    raw[rowOff] = 0;
+    const my = Math.floor(y / scale) - border;
+    for (let x = 0; x < dim; x++) {
+      const mx = Math.floor(x / scale) - border;
+      const dark =
+        my >= 0 && my < size && mx >= 0 && mx < size && mod[my][mx] === 1;
+      raw[rowOff + 1 + x] = dark ? 0 : 255;
+    }
+  }
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const td = Buffer.concat([Buffer.from(type), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(td) >>> 0);
+    return Buffer.concat([len, td, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(dim, 0);
+  ihdr.writeUInt32BE(dim, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 0; // grayscale
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+  return c ^ 0xffffffff;
+}
+
 /* ---------------- 服务器 ---------------- */
 const SITES = [
   {
@@ -469,25 +740,32 @@ function configFile() {
   const dir = process.env.NODE_PATH || '.';
   return pathMod.join(dir, 'huajuan-config.json');
 }
+const PAN_FIELDS = [
+  ['quark', '夸克 cookie', 'pan.quark.cn 登录后复制'],
+  ['uc', 'UC cookie', 'drive.uc.cn 登录后复制'],
+  ['baidu', '百度 cookie', 'pan.baidu.com 登录后复制'],
+  ['ali', '阿里 cookie', 'aliyundrive.com 登录后复制'],
+  ['115', '115 cookie', '115.com 登录后复制'],
+  ['xunlei', '迅雷 cookie', 'pan.xunlei.com 登录后复制'],
+];
 function loadUserConfig() {
   try {
     const data = JSON.parse(fs.readFileSync(configFile(), 'utf8'));
     if (data && typeof data === 'object') {
       CONFIG.pans = CONFIG.pans || {};
-      if (data.quarkCookie) {
-        CONFIG.pans.quark = { ...(CONFIG.pans.quark || {}), cookie: data.quarkCookie };
-      }
-      if (data.baiduCookie) {
-        CONFIG.pans.baidu = { ...(CONFIG.pans.baidu || {}), cookie: data.baiduCookie };
+      for (const [name] of PAN_FIELDS) {
+        const v = data[name + 'Cookie'];
+        if (v) CONFIG.pans[name] = { ...(CONFIG.pans[name] || {}), cookie: v };
       }
     }
   } catch (_) {}
 }
 function saveUserConfig() {
-  const data = {
-    quarkCookie: (CONFIG.pans && CONFIG.pans.quark && CONFIG.pans.quark.cookie) || '',
-    baiduCookie: (CONFIG.pans && CONFIG.pans.baidu && CONFIG.pans.baidu.cookie) || '',
-  };
+  const data = {};
+  for (const [name] of PAN_FIELDS) {
+    data[name + 'Cookie'] =
+      (CONFIG.pans && CONFIG.pans[name] && CONFIG.pans[name].cookie) || '';
+  }
   try {
     fs.writeFileSync(configFile(), JSON.stringify(data, null, 2));
     return true;
@@ -553,17 +831,14 @@ button{margin-top:22px;width:100%;padding:13px;border:0;border-radius:10px;backg
 .tip{color:#9aa0a6;font-size:12px;line-height:1.6;margin-top:16px}
 </style></head><body>
 <h2>花卷源配置</h2>
-<div class="sub">填入网盘登录 cookie 后，详情页的夸克/百度文件才能播放。cookie 只保存在本机，不上传。</div>
-<label>夸克 cookie<span class="st">${cookieStatus('quark')}</span></label>
-<textarea id="quark" placeholder="粘贴夸克网盘登录 cookie（pan.quark.cn 登录后从浏览器复制）"></textarea>
-<label>百度 cookie<span class="st">${cookieStatus('baidu')}</span></label>
-<textarea id="baidu" placeholder="粘贴百度网盘登录 cookie（可选）"></textarea>
+<div class="sub">填入网盘登录 cookie 后，详情页的网盘文件才能播放。cookie 只保存在本机，不上传。当前花卷源实际使用夸克 cookie，其余为预留。</div>
+${PAN_FIELDS.map(([name,label,tip])=>`<label>${label}<span class="st">${cookieStatus(name)}</span></label><textarea id="${name}" placeholder="粘贴${label}（${tip}）"></textarea>`).join('')}
 <button onclick="save()">保存</button>
 <div id="msg"></div>
 <div class="tip">说明：留空保存不会清除已填的 cookie；要清除请填入单个空格后保存。保存后回到播放器，重新进入详情页即可。</div>
 <script>
 async function save(){
-  const body={quarkCookie:document.getElementById('quark').value,baiduCookie:document.getElementById('baidu').value};
+  const body={}; for (const n of ['quark','uc','baidu','ali','115','xunlei']) body[n+'Cookie']=document.getElementById(n).value;
   const r=await fetch('/website/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const j=await r.json().catch(()=>({}));
   document.getElementById('msg').textContent=j.msg||'保存失败';
@@ -586,8 +861,7 @@ async function save(){
       const v = val.trim();
       CONFIG.pans[name] = { ...(CONFIG.pans[name] || {}), cookie: v };
     };
-    apply('quark', body.quarkCookie);
-    apply('baidu', body.baiduCookie);
+    for (const [name] of PAN_FIELDS) apply(name, body[name + 'Cookie']);
     const persisted = saveUserConfig();
     return sendJson(res, {
       ok: true,
@@ -596,18 +870,61 @@ async function save(){
         : '已保存到内存（本机文件写入失败，重启后需重填）',
     });
   }
+  const basesetProxy = path.match(/^\/spider\/baseset\/3\/proxy\/(.+)$/);
+  if (req.method === 'GET' && basesetProxy) {
+    let target = '';
+    try {
+      target = Buffer.from(
+        decodeURIComponent(basesetProxy[1]),
+        'base64'
+      ).toString('utf8');
+    } catch (_) {}
+    if (!/^https?:\/\//.test(target)) {
+      return sendJson(res, { code: 1, msg: 'bad target' }, 400);
+    }
+    const png = qrPng(target);
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Content-Length': png.length,
+      'Cache-Control': 'no-store',
+    });
+    return res.end(png);
+  }
   const basesetMatch = path.match(/^\/spider\/baseset\/3\/(\w+)$/);
   if (req.method === 'POST' && basesetMatch) {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const action = basesetMatch[1];
+    const host = req.headers.host || `127.0.0.1:${port}`;
+    const websiteUrl = `http://${host}/website`;
     if (action === 'init') return sendJson(res, {});
     if (action === 'home' || action === 'homeVod') {
-      const host = req.headers.host || `127.0.0.1:${port}`;
       return sendJson(res, {
-        class: [{ type_id: 'setting', type_name: `http://${host}/website` }],
+        class: [{ type_id: 'setting', type_name: websiteUrl }],
         list: [],
       });
+    }
+    if (action === 'category') {
+      const qrUrl =
+        `http://${host}/spider/baseset/3/proxy/` +
+        Buffer.from(websiteUrl).toString('base64');
+      return sendJson(res, {
+        page: 1,
+        pagecount: 1,
+        limit: 1,
+        total: 1,
+        list: [
+          {
+            vod_id: 'openInternalWebsite',
+            vod_name: '通用配置',
+            vod_pic: qrUrl,
+            vod_remarks: '点开配置网盘 cookie',
+          },
+        ],
+      });
+    }
+    if (action === 'detail') {
+      return sendJson(res, { list: [{ vod_name: '', vod_content: '' }] });
     }
     return sendJson(res, {});
   }
