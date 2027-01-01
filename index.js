@@ -1,0 +1,551 @@
+'use strict';
+/*
+ * 花卷源 · 自写运行时（单文件，零依赖，只用 Node 内置模块）
+ *
+ * 播放器加载方式（四文件 dist）：
+ *   配置地址填 index.js.md5 的 URL，播放器下载 index.js / index.config.js 并校验 md5，
+ *   然后 require 本文件、调用 start(config)，再访问本地服务器：
+ *     GET  /full-config                  -> 站点列表
+ *     POST /spider/huajuan/3/init|home|category|detail|search|play
+ *     GET  /spider/huajuan/3/proxy/...   -> 网盘流代理（带 cookie 转发）
+ *
+ * 站点：www.hjzhencai.top（花卷，MacCMS mxpro，网盘下载站）
+ * 详情页只有百度/夸克等分享链接。夸克走分享接口列文件；
+ * 播放直链需要夸克登录 cookie，可在 index.config.js 的 pans.quark.cookie
+ * 或环境变量 QUARK_COOKIE 里填（注意：公开仓库不要填真实 cookie，
+ * 优先用播放器传给 start(config) 的配置）。
+ */
+const http = require('node:http');
+const https = require('node:https');
+const { URL } = require('node:url');
+
+const HOST = 'https://www.hjzhencai.top';
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const CLASSES = [
+  { type_id: '22', type_name: '臻彩严选' },
+  { type_id: '1', type_name: '电影' },
+  { type_id: '2', type_name: '剧集' },
+  { type_id: '3', type_name: '动漫' },
+  { type_id: '21', type_name: '综艺' },
+];
+
+let CONFIG = {};
+let server = null;
+let port = 0;
+
+/* ---------------- 基础 HTTP ---------------- */
+function request(url, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const lib = u.protocol === 'https:' ? https : http;
+    const body = opts.body == null ? null : Buffer.from(String(opts.body));
+    const req = lib.request(
+      {
+        method: opts.method || (body ? 'POST' : 'GET'),
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search,
+        headers: {
+          'User-Agent': UA,
+          ...(body ? { 'Content-Length': body.length } : {}),
+          ...(opts.headers || {}),
+        },
+        timeout: opts.timeout || 20000,
+      },
+      (res) => {
+        if (
+          res.statusCode >= 300 &&
+          res.statusCode < 400 &&
+          res.headers.location &&
+          (opts.redirects == null || opts.redirects > 0)
+        ) {
+          res.resume();
+          const next = new URL(res.headers.location, url).toString();
+          resolve(request(next, { ...opts, redirects: (opts.redirects ?? 5) - 1 }));
+          return;
+        }
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () =>
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          }),
+        );
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('request timeout')));
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+async function getHtml(path) {
+  const url = path.startsWith('http') ? path : HOST + path;
+  const r = await request(url, { headers: { Referer: HOST + '/' } });
+  if (r.status >= 400) throw new Error(`站点返回 ${r.status}`);
+  return r.body.toString('utf8');
+}
+
+async function getJson(url, opts = {}) {
+  const r = await request(url, opts);
+  const text = r.body.toString('utf8');
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch (_) {}
+  return { status: r.status, json, text };
+}
+
+/* ---------------- HTML 解析（正则，够用为止） ---------------- */
+function decodeEntities(s) {
+  return String(s || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ');
+}
+function stripTags(s) {
+  return decodeEntities(String(s || '').replace(/<[^>]*>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+function abs(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return '';
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (raw.startsWith('//')) return 'https:' + raw;
+  try {
+    return new URL(raw, HOST + '/').toString();
+  } catch (_) {
+    return raw;
+  }
+}
+
+function parseCards(html) {
+  const list = [];
+  const seen = new Set();
+  const re = /<a[^>]+href="[^"]*\/vod\/detail\/id\/(\d+)\.html"[^>]*>/g;
+  let m;
+  while ((m = re.exec(html))) {
+    const id = m[1];
+    if (seen.has(id)) continue;
+    const tag = m[0];
+    const windowHtml = html.slice(m.index, m.index + 1200);
+    const titleAttr = tag.match(/title="([^"]+)"/);
+    const titleDiv = windowHtml.match(
+      /module-(?:poster|card)-item-title[^>]*>(?:<a[^>]*>)?(?:<strong>)?([^<]+)/,
+    );
+    const img = windowHtml.match(/<img[^>]+>/);
+    const imgTag = img ? img[0] : '';
+    const pic =
+      (imgTag.match(/data-original="([^"]+)"/) || [])[1] ||
+      (imgTag.match(/src="([^"]+)"/) || [])[1] ||
+      '';
+    const alt = (imgTag.match(/alt="([^"]+)"/) || [])[1] || '';
+    const note = windowHtml.match(/module-item-note[^>]*>([^<]+)</);
+    const name = decodeEntities(
+      (titleAttr && titleAttr[1]) || (titleDiv && titleDiv[1]) || alt || '',
+    ).trim();
+    if (!name) continue;
+    seen.add(id);
+    list.push({
+      vod_id: id,
+      vod_name: name,
+      vod_pic: abs(pic),
+      vod_remarks: note ? stripTags(note[1]) : '',
+    });
+  }
+  return list;
+}
+
+function pageCountOf(html, page, count) {
+  let max = page;
+  const re = /\/page\/(\d+)\.html/g;
+  let m;
+  while ((m = re.exec(html))) max = Math.max(max, parseInt(m[1], 10) || page);
+  if (max === page && count >= 30) max = page + 1;
+  return max;
+}
+
+function isShareUrl(url) {
+  return /magnet:|pan\.quark\.cn|drive\.uc\.cn|aliyundrive\.com|alipan\.com|pan\.baidu\.com|cloud\.189\.cn|115\.com|123pan\.com|pan\.xunlei\.com/i.test(
+    String(url || ''),
+  );
+}
+function extractShareUrls(html) {
+  const set = new Set();
+  const re = /href="([^"]+)"/g;
+  let m;
+  while ((m = re.exec(html))) {
+    const href = decodeEntities(m[1]).trim();
+    if (isShareUrl(href)) set.add(href);
+  }
+  const plain = html.match(/https?:\/\/[^\s"'<>，。；、]+/g) || [];
+  for (const u of plain) if (isShareUrl(u)) set.add(decodeEntities(u));
+  return [...set];
+}
+
+/* ---------------- 夸克网盘 ---------------- */
+function quarkCookie() {
+  return (
+    process.env.QUARK_COOKIE ||
+    CONFIG?.pans?.quark?.cookie ||
+    CONFIG?.quark?.cookie ||
+    ''
+  );
+}
+function parseQuarkShare(url) {
+  const m = String(url).match(/pan\.quark\.cn\/s\/([A-Za-z0-9]+)/);
+  if (!m) return null;
+  const pwd = String(url).match(/[?&](?:pwd|passcode)=([A-Za-z0-9]+)/);
+  return { pwdId: m[1], passcode: pwd ? pwd[1] : '' };
+}
+async function quarkToken(pwdId, passcode) {
+  const { status, json } = await getJson(
+    'https://drive-h.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pwd_id: pwdId, passcode: passcode || '' }),
+    },
+  );
+  if (status !== 200 || !json?.data?.stoken) {
+    throw new Error(json?.message || `夸克分享接口 ${status}`);
+  }
+  return json.data.stoken;
+}
+async function quarkList(pwdId, stoken, pdirFid) {
+  const u =
+    'https://drive-h.quark.cn/1/clouddrive/share/sharepage/detail?pr=ucpro&fr=pc' +
+    `&pwd_id=${encodeURIComponent(pwdId)}&stoken=${encodeURIComponent(stoken)}` +
+    `&pdir_fid=${encodeURIComponent(pdirFid || '0')}&_page=1&_size=100` +
+    '&_fetch_banner=0&_fetch_share=0&_fetch_total=1';
+  const { status, json } = await getJson(u);
+  if (status !== 200 || !Array.isArray(json?.data?.list)) {
+    throw new Error(json?.message || `夸克文件列表 ${status}`);
+  }
+  return json.data.list;
+}
+const VIDEO_EXT = /\.(mp4|mkv|avi|mov|wmv|flv|ts|m3u8|rmvb|webm)$/i;
+async function quarkFiles(shareUrl, depth = 0) {
+  const share = parseQuarkShare(shareUrl);
+  if (!share) return [];
+  const stoken = await quarkToken(share.pwdId, share.passcode);
+  const out = [];
+  async function walk(pdir, d) {
+    const list = await quarkList(share.pwdId, stoken, pdir);
+    for (const f of list) {
+      if (f.dir) {
+        if (d < 3) await walk(f.fid, d + 1);
+      } else if (VIDEO_EXT.test(f.file_name || '')) {
+        out.push({
+          fid: f.fid,
+          name: f.file_name,
+          size: f.size || 0,
+          token: f.share_fid_token || '',
+        });
+      }
+    }
+  }
+  await walk('0', depth);
+  out.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+  return out.map((f) => ({ ...f, pwdId: share.pwdId, stoken }));
+}
+async function quarkDownloadUrl(fid) {
+  const cookie = quarkCookie();
+  if (!cookie) return '';
+  const { status, json } = await getJson(
+    'https://drive-h.quark.cn/1/clouddrive/file/download?pr=ucpro&fr=pc',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ fids: [fid] }),
+    },
+  );
+  if (status !== 200) return '';
+  const item = Array.isArray(json?.data) ? json.data[0] : json?.data;
+  return item?.download_url || item?.url || '';
+}
+
+/* ---------------- 源接口 ---------------- */
+function pageOf(v) {
+  const p = parseInt(v, 10);
+  return Number.isFinite(p) && p > 0 ? p : 1;
+}
+
+async function home() {
+  let list = [];
+  try {
+    list = parseCards(await getHtml('/')).slice(0, 36);
+  } catch (_) {}
+  return { class: CLASSES, filters: {}, list };
+}
+
+async function category(body) {
+  const page = pageOf(body.page);
+  const tid = String(body.id || '1').trim() || '1';
+  const html = await getHtml(
+    `/index.php/vod/show/id/${encodeURIComponent(tid)}/page/${page}.html`,
+  );
+  const list = parseCards(html);
+  const pagecount = pageCountOf(html, page, list.length);
+  return { page, pagecount, limit: 40, total: pagecount * 40, list };
+}
+
+async function search(body) {
+  const page = pageOf(body.page);
+  const wd = String(body.wd || '').trim();
+  if (!wd) return { page, pagecount: page, limit: 30, total: 0, list: [] };
+  const html = await getHtml(
+    `/index.php/vod/search/wd/${encodeURIComponent(wd)}/page/${page}.html`,
+  );
+  const list = parseCards(html);
+  const pagecount = pageCountOf(html, page, list.length);
+  return { page, pagecount, limit: 30, total: pagecount * 30, list };
+}
+
+async function detail(body, req) {
+  const ids = Array.isArray(body.id) ? body.id : [body.id];
+  const list = [];
+  for (const rawId of ids.filter(Boolean)) {
+    const id = String(rawId).replace(/\D/g, '') || String(rawId);
+    const html = await getHtml(`/index.php/vod/detail/id/${encodeURIComponent(id)}.html`);
+    const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/);
+    const titleTag = html.match(/<title>([\s\S]*?)<\/title>/);
+    const name = h1
+      ? stripTags(h1[1])
+      : stripTags(titleTag ? titleTag[1] : '').replace(/详情介绍.*$/, '');
+    const poster = html.match(
+      /module-info-poster[\s\S]{0,600}?<img[^>]+(?:data-original|src)="([^"]+)"/,
+    );
+    const desc = html.match(/name="description" content="([^"]*)"/);
+    const info = {};
+    const infoRe =
+      /module-info-item-title[^>]*>([^<]+)<\/span>([\s\S]*?)<\/div>/g;
+    let im;
+    while ((im = infoRe.exec(html))) {
+      info[im[1].trim().replace(/[：:]$/, '')] = stripTags(im[2]);
+    }
+    const tags = [...html.matchAll(/module-info-tag-link">([\s\S]*?)<\/div>/g)]
+      .map((x) => stripTags(x[1]).replace(/\s*\/\s*$/, ''))
+      .filter(Boolean);
+    const year = tags.find((t) => /^\d{4}$/.test(t)) || '';
+    const rest = tags.filter((t) => t !== year);
+
+    const vod = {
+      vod_id: id,
+      vod_name: name,
+      vod_pic: abs(poster ? poster[1] : ''),
+      vod_remarks: info['备注'] || info['集数'] || '',
+      vod_content: desc
+        ? decodeEntities(desc[1]).replace(/^[^：:]{0,40}剧情[:：]/, '').trim()
+        : '',
+      vod_year: year,
+      vod_area: rest[0] || '',
+      vod_actor: (info['主演'] || '').replace(/\s*\/\s*$/, ''),
+      vod_director: (info['导演'] || '').replace(/\s*\/\s*$/, ''),
+      vod_class: rest[1] || '',
+      vod_play_from: '',
+      vod_play_url: '',
+    };
+
+    const shareUrls = extractShareUrls(html);
+    const froms = [];
+    const urls = [];
+    for (const shareUrl of shareUrls) {
+      if (/pan\.quark\.cn/.test(shareUrl)) {
+        try {
+          const files = await quarkFiles(shareUrl);
+          if (files.length) {
+            froms.push('夸克网盘');
+            urls.push(
+              files
+                .map(
+                  (f) =>
+                    `${f.name.replace(/[$#]/g, ' ')}$quark|${f.pwdId}|${f.fid}`,
+                )
+                .join('#'),
+            );
+            continue;
+          }
+        } catch (_) {}
+      }
+      const label = /pan\.baidu\.com/.test(shareUrl)
+        ? '百度网盘'
+        : /pan\.quark\.cn/.test(shareUrl)
+          ? '夸克网盘'
+          : '网盘链接';
+      froms.push(label);
+      urls.push(`打开链接$${shareUrl}`);
+    }
+    vod.vod_play_from = froms.join('$$$');
+    vod.vod_play_url = urls.join('$$$');
+    list.push(vod);
+  }
+  return { list };
+}
+
+async function play(body, req) {
+  const id = String(body.id || '').trim();
+  if (id.startsWith('quark|')) {
+    const [, , fid] = id.split('|');
+    const url = await quarkDownloadUrl(fid).catch(() => '');
+    if (url) {
+      const host = req.headers.host || `127.0.0.1:${port}`;
+      return {
+        parse: 0,
+        url: `http://${host}/spider/huajuan/3/proxy/quark/${encodeURIComponent(fid)}`,
+        header: {},
+      };
+    }
+    return {
+      parse: 0,
+      url: '',
+      msg: '夸克播放需要登录 cookie：在配置 pans.quark.cookie 里填入后再试',
+    };
+  }
+  if (/^https?:\/\//.test(id)) return { parse: 1, url: id, header: {} };
+  return { parse: 0, url: '', msg: '没有可播放地址' };
+}
+
+/* ---------------- 服务器 ---------------- */
+const SITES = [
+  {
+    key: 'nodejs_huajuan',
+    name: '花卷',
+    type: 3,
+    api: '/spider/huajuan/3',
+    searchable: 1,
+    quickSearch: 1,
+    filterable: 0,
+  },
+];
+
+function sendJson(res, obj, status = 200) {
+  const data = Buffer.from(JSON.stringify(obj));
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': data.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(data);
+}
+
+async function handle(req, res) {
+  const u = new URL(req.url, 'http://127.0.0.1');
+  const path = u.pathname.replace(/\/+$/, '') || '/';
+
+  if (req.method === 'GET' && path === '/full-config') {
+    return sendJson(res, { video: { sites: SITES }, sites: SITES });
+  }
+  if (req.method === 'GET' && path === '/config') {
+    return sendJson(res, { code: 0, data: { sites: SITES } });
+  }
+  if (req.method === 'GET' && path === '/') {
+    return sendJson(res, { code: 0, name: '花卷源', sites: SITES });
+  }
+
+  const proxyMatch = path.match(/^\/spider\/huajuan\/3\/proxy\/quark\/(.+)$/);
+  if (req.method === 'GET' && proxyMatch) {
+    const fid = decodeURIComponent(proxyMatch[1]);
+    const url = await quarkDownloadUrl(fid).catch(() => '');
+    if (!url) return sendJson(res, { code: 1, msg: '夸克直链获取失败' }, 502);
+    const headers = { 'User-Agent': UA };
+    if (req.headers.range) headers.Range = req.headers.range;
+    const upstream = await request(url, { headers, redirects: 5 }).catch(() => null);
+    if (!upstream) return sendJson(res, { code: 1, msg: '上游请求失败' }, 502);
+    const outHeaders = { 'Content-Type': 'video/mp4' };
+    for (const h of ['content-length', 'content-range', 'accept-ranges']) {
+      if (upstream.headers[h]) outHeaders[h] = upstream.headers[h];
+    }
+    res.writeHead(upstream.status, outHeaders);
+    return res.end(upstream.body);
+  }
+
+  const actionMatch = path.match(/^\/spider\/huajuan\/3\/(\w+)$/);
+  if (req.method === 'POST' && actionMatch) {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    let body = {};
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    } catch (_) {}
+    const action = actionMatch[1];
+    try {
+      if (action === 'init') return sendJson(res, {});
+      if (action === 'home' || action === 'homeVod') return sendJson(res, await home(body));
+      if (action === 'category') return sendJson(res, await category(body));
+      if (action === 'detail') return sendJson(res, await detail(body, req));
+      if (action === 'search') return sendJson(res, await search(body));
+      if (action === 'play') return sendJson(res, await play(body, req));
+      return sendJson(res, { code: 1, msg: `未知接口 ${action}` }, 404);
+    } catch (err) {
+      return sendJson(
+        res,
+        { code: 1, msg: String(err && err.message ? err.message : err), list: [] },
+        200,
+      );
+    }
+  }
+
+  return sendJson(res, { code: 1, msg: 'not found' }, 404);
+}
+
+async function start(config) {
+  CONFIG = config && typeof config === 'object' ? config : {};
+  if (server) return server;
+  server = http.createServer((req, res) => {
+    handle(req, res).catch((err) => {
+      try {
+        sendJson(res, { code: 1, msg: String(err) }, 500);
+      } catch (_) {}
+    });
+  });
+  const origAddress = server.address.bind(server);
+  server.address = () => {
+    const a = origAddress() || { port };
+    return {
+      ...a,
+      port: a.port || port,
+      url: `http://127.0.0.1:${a.port || port}`,
+      dynamic: 'js2p://_WEB_',
+    };
+  };
+  await new Promise((resolve) => {
+    const tryListen = (p) => {
+      const onError = (err) => {
+        if (err && err.code === 'EADDRINUSE') tryListen(p + 1);
+        else resolve();
+      };
+      server.once('error', onError);
+      server.listen(p, '0.0.0.0', () => {
+        server.removeListener('error', onError);
+        port = p;
+        console.log(`[huajuan] listening on http://127.0.0.1:${p}`);
+        resolve();
+      });
+    };
+    tryListen(Number(process.env.DEV_HTTP_PORT) || 2333);
+  });
+  return server;
+}
+
+async function stop() {
+  if (!server) return;
+  const s = server;
+  server = null;
+  await new Promise((resolve) => s.close(() => resolve()));
+}
+
+module.exports = { start, stop };
+
+if (require.main === module) {
+  start({}).then(() => console.log('[huajuan] standalone mode'));
+}
