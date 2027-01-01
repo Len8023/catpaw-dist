@@ -861,59 +861,140 @@ async function handle(req, res) {
     });
   }
   if (req.method === 'GET' && (path === '/website' || (path.startsWith('/website/') && path !== '/website/health'))) {
+    const fieldHtml = PAN_FIELDS.map(
+      ([name, label, tip]) => `
+      <div class="field">
+        <div class="frow"><span>${label}</span><span class="st" id="st-${name}">${cookieStatus(name)}</span></div>
+        <textarea id="${name}" placeholder="粘贴${label}（${tip}）"></textarea>
+        <div class="btnrow">
+          ${name === 'quark' ? '<button class="ghost" onclick="testCookie()">检测 cookie</button>' : ''}
+          <button class="ghost" onclick="clearField('${name}')">清除</button>
+        </div>
+      </div>`
+    ).join('');
     const html = `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>花卷源配置</title>
 <style>
-body{font-family:-apple-system,sans-serif;margin:0;padding:20px;background:#111318;color:#e2e2e9}
-h2{margin:0 0 4px}.sub{color:#9aa0a6;font-size:13px;margin-bottom:20px}
-label{display:block;margin:18px 0 6px;font-size:14px}
-.st{color:#a8c7fa;font-size:12px;margin-left:8px}
-textarea{width:100%;box-sizing:border-box;min-height:88px;border-radius:10px;border:1px solid #44474f;background:#1c1e24;color:#e2e2e9;padding:10px;font-size:13px}
-button{margin-top:22px;width:100%;padding:13px;border:0;border-radius:10px;background:#0b57d0;color:#fff;font-size:16px}
-#msg{margin-top:14px;font-size:14px;color:#c4eed0}
-.tip{color:#9aa0a6;font-size:12px;line-height:1.6;margin-top:16px}
+*{box-sizing:border-box}
+body{font-family:-apple-system,sans-serif;margin:0;padding:20px 16px 40px;background:#0f1115;color:#e2e2e9}
+h2{margin:0;font-size:22px}
+.sub{color:#9aa0a6;font-size:13px;margin:6px 0 18px;line-height:1.6}
+.card{background:#171a21;border:1px solid #262b36;border-radius:14px;padding:16px;margin-bottom:14px}
+.card h3{margin:0 0 4px;font-size:16px}
+.card .desc{color:#9aa0a6;font-size:12px;line-height:1.6;margin-bottom:12px}
+.frow{display:flex;justify-content:space-between;align-items:center;margin:14px 0 6px;font-size:14px}
+.st{color:#a8c7fa;font-size:12px}
+textarea{width:100%;min-height:76px;border-radius:10px;border:1px solid #333a47;background:#10131a;color:#e2e2e9;padding:10px;font-size:13px;resize:vertical}
+textarea.one{min-height:44px}
+button{padding:11px 16px;border:0;border-radius:10px;background:#0b57d0;color:#fff;font-size:15px}
+button.ghost{background:#1c2029;border:1px solid #333a47;color:#c4c6d0;font-size:13px;padding:8px 12px}
+.btnrow{display:flex;gap:8px;margin-top:8px}
+.save{width:100%;padding:14px;font-size:16px;margin-top:4px}
+#msg{margin-top:14px;font-size:14px;line-height:1.6;min-height:20px}
+.ok{color:#c4eed0}.bad{color:#f2b8b5}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#9aa0a6;margin-right:6px}
 </style></head><body>
 <h2>花卷源配置</h2>
-<div class="sub">站点失效时在这里换新站地址；填入网盘 cookie 后详情页文件才能播放。配置只保存在本机，不上传。</div>
-<label>站点地址<span class="st" id="health">检测中…</span></label>
-<textarea id="siteHost" style="min-height:44px" placeholder="https://www.hjzhencai.top">${HOST}</textarea>
-<button onclick="testHost()" style="background:#1c1e24;border:1px solid #44474f">检测站点</button>
-${PAN_FIELDS.map(([name,label,tip])=>`<label>${label}<span class="st">${cookieStatus(name)}</span></label><textarea id="${name}" placeholder="粘贴${label}（${tip}）"></textarea>`).join('')}
-<button onclick="save()">保存</button>
+<div class="sub">配置只保存在本机，不上传。保存后立即生效，回到播放器重新进入详情页即可。</div>
+
+<div class="card">
+  <h3>站点</h3>
+  <div class="desc">源站失效/换域名时改这里。保存前会自动检测新站可用性，验不过不会保存。</div>
+  <div class="frow"><span>站点地址</span><span class="st" id="health"><span class="dot"></span>检测中…</span></div>
+  <textarea id="siteHost" class="one" placeholder="https://www.hjzhencai.top">${HOST}</textarea>
+  <div class="btnrow"><button class="ghost" onclick="testHost()">检测站点</button></div>
+</div>
+
+<div class="card">
+  <h3>网盘账号</h3>
+  <div class="desc">花卷详情页是网盘分享链接。填入登录 cookie 后才能取直链播放；当前实际使用夸克，UC/百度为预留。留空保存不会清除已填内容，清除请点对应按钮。</div>
+  ${fieldHtml}
+</div>
+
+<button class="save" onclick="save()">保存全部</button>
 <div id="msg"></div>
-<div class="tip">说明：留空保存不会清除已填的 cookie；要清除请填入单个空格后保存。保存后回到播放器，重新进入详情页即可。</div>
+
 <script>
+const $=id=>document.getElementById(id);
+function show(text,ok){const m=$('msg');m.textContent=text;m.className=ok?'ok':'bad';}
 async function loadHealth(){
   try{
     const j=await (await fetch('/website/health')).json();
-    document.getElementById('health').textContent=(j.ok?'● 正常':'● 失效')+' '+j.msg+'（'+j.ms+'ms）';
-    document.getElementById('health').style.color=j.ok?'#c4eed0':'#f2b8b5';
-  }catch(e){ document.getElementById('health').textContent='检测失败'; }
+    $('health').innerHTML='<span class="dot" style="background:'+(j.ok?'#34a853':'#d93025')+'"></span>'+(j.ok?'正常':'失效')+' · '+j.msg+'（'+j.ms+'ms）';
+  }catch(e){$('health').textContent='检测失败';}
 }
 async function testHost(){
-  const host=document.getElementById('siteHost').value.trim();
-  document.getElementById('msg').textContent='正在检测 '+host+' …';
+  const host=$('siteHost').value.trim();
+  show('正在检测 '+host+' …',true);
   const r=await fetch('/website/test-host',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host})});
   const j=await r.json().catch(()=>({}));
-  document.getElementById('msg').textContent=j.msg||'检测失败';
-  document.getElementById('msg').style.color=j.ok?'#c4eed0':'#f2b8b5';
+  show(j.msg||'检测失败',!!j.ok);
 }
-loadHealth();
-async function save(){
-  const body={siteHost:document.getElementById('siteHost').value.trim()}; for (const n of ['quark','uc','baidu']) body[n+'Cookie']=document.getElementById(n).value;
+async function testCookie(){
+  show('正在检测夸克 cookie …',true);
+  const cookie=$('quark').value.trim();
+  const r=await fetch('/website/test-cookie',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cookie})});
+  const j=await r.json().catch(()=>({}));
+  show(j.msg||'检测失败',!!j.ok);
+}
+async function clearField(name){
+  if(!confirm('确定清除已保存的 '+name+' cookie？'))return;
+  const body={};body[name+'Cookie']=' ';
   const r=await fetch('/website/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const j=await r.json().catch(()=>({}));
-  document.getElementById('msg').textContent=j.msg||'保存失败';
-  if(j.ok) setTimeout(()=>location.reload(),800);
+  show(j.ok?'已清除':'清除失败',!!j.ok);
+  if(j.ok)setTimeout(()=>location.reload(),700);
 }
+async function save(){
+  const body={siteHost:$('siteHost').value.trim()};
+  for(const n of ['quark','uc','baidu'])body[n+'Cookie']=$(n).value;
+  show('保存中…',true);
+  const r=await fetch('/website/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({}));
+  show(j.msg||'保存失败',!!j.ok);
+  if(j.ok)setTimeout(()=>location.reload(),900);
+}
+loadHealth();
 </script></body></html>`;
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(html);
   }
   if (req.method === 'GET' && path === '/website/health') {
     return sendJson(res, await checkSiteHealth(false));
+  }
+  if (req.method === 'POST' && path === '/website/test-cookie') {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    let body = {};
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    } catch (_) {}
+    const cookie =
+      String(body.cookie || '').trim() ||
+      (CONFIG.pans && CONFIG.pans.quark && CONFIG.pans.quark.cookie) ||
+      '';
+    if (!cookie) return sendJson(res, { ok: false, msg: '还没有填夸克 cookie' });
+    try {
+      const r = await request(
+        'https://drive-h.quark.cn/1/clouddrive/config?pr=ucpro&fr=pc',
+        { headers: { Cookie: cookie }, timeout: 12000 }
+      );
+      const j = JSON.parse(r.body.toString('utf8') || '{}');
+      const ok = r.status < 400 && j.status !== 401;
+      return sendJson(res, {
+        ok,
+        msg: ok
+          ? '夸克 cookie 有效，已登录'
+          : '夸克 cookie 无效或已过期，请重新登录后复制',
+      });
+    } catch (err) {
+      return sendJson(res, {
+        ok: false,
+        msg: '检测失败：' + String(err && err.message ? err.message : err),
+      });
+    }
   }
   if (req.method === 'POST' && path === '/website/test-host') {
     const chunks = [];
@@ -1027,6 +1108,20 @@ async function save(){
       });
     }
     if (action === 'detail') {
+      let id = '';
+      try {
+        id = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}').id || '';
+      } catch (_) {}
+      if (id === 'openInternalWebsite') {
+        if (typeof globalThis.messageToDart === 'function') {
+          await globalThis
+            .messageToDart({
+              action: 'openInternalWebview',
+              opt: { url: websiteUrl },
+            })
+            .catch(() => {});
+        }
+      }
       return sendJson(res, { list: [{ vod_name: '', vod_content: '' }] });
     }
     return sendJson(res, {});
