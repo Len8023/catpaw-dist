@@ -539,29 +539,50 @@ async function start(config) {
   if (typeof globalThis.messageToDart === 'function') {
     server.messageToDart = globalThis.messageToDart;
   }
-  const origAddress = server.address.bind(server);
-  server.address = () => {
-    const a = origAddress() || { port };
-    return {
-      ...a,
-      port: a.port || port,
-      url: `http://127.0.0.1:${a.port || port}`,
-      dynamic: 'js2p://_WEB_',
+  try {
+    const origAddress =
+      typeof server.address === 'function' ? server.address.bind(server) : null;
+    server.address = () => {
+      let a = null;
+      try {
+        a = origAddress ? origAddress() : null;
+      } catch (_) {}
+      const p = (a && a.port) || port;
+      return {
+        ...(a || {}),
+        port: p,
+        url: `http://127.0.0.1:${p}`,
+        dynamic: 'js2p://_WEB_',
+      };
     };
-  };
+  } catch (_) {}
   await new Promise((resolve) => {
     const tryListen = (p) => {
-      const onError = (err) => {
-        if (err && err.code === 'EADDRINUSE') tryListen(p + 1);
-        else resolve();
+      let done = false;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          resolve();
+        }
       };
-      server.once('error', onError);
-      server.listen(p, '0.0.0.0', () => {
-        server.removeListener('error', onError);
-        port = p;
-        console.log(`[huajuan] listening on http://127.0.0.1:${p}`);
-        resolve();
-      });
+      const onError = (err) => {
+        if (err && err.code === 'EADDRINUSE' && p < 2400) tryListen(p + 1);
+        else finish();
+      };
+      try {
+        if (typeof server.once === 'function') server.once('error', onError);
+        else if (typeof server.on === 'function') server.on('error', onError);
+      } catch (_) {}
+      try {
+        server.listen(p, '0.0.0.0', () => {
+          port = p;
+          console.log(`[huajuan] listening on http://127.0.0.1:${p}`);
+          finish();
+        });
+      } catch (err) {
+        onError(err);
+      }
+      setTimeout(finish, 3000);
     };
     tryListen(Number(process.env.DEV_HTTP_PORT) || 2333);
   });
