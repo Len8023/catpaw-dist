@@ -44,7 +44,8 @@ function lanIp() {
   return '127.0.0.1';
 }
 
-const HOST = 'https://www.hjzhencai.top';
+const DEFAULT_HOST = 'https://www.hjzhencai.top';
+let HOST = DEFAULT_HOST;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -754,11 +755,14 @@ function loadUserConfig() {
         const v = data[name + 'Cookie'];
         if (v) CONFIG.pans[name] = { ...(CONFIG.pans[name] || {}), cookie: v };
       }
+      if (data.siteHost && /^https?:\/\//.test(data.siteHost)) {
+        HOST = data.siteHost.replace(/\/+$/, '');
+      }
     }
   } catch (_) {}
 }
 function saveUserConfig() {
-  const data = {};
+  const data = { siteHost: HOST };
   for (const [name] of PAN_FIELDS) {
     data[name + 'Cookie'] =
       (CONFIG.pans && CONFIG.pans[name] && CONFIG.pans[name].cookie) || '';
@@ -774,6 +778,50 @@ function cookieStatus(name) {
   const c =
     (CONFIG.pans && CONFIG.pans[name] && CONFIG.pans[name].cookie) || '';
   return c ? `已填写（${c.length} 字符）` : '未填写';
+}
+
+
+/* ---------------- 站点健康检测 ---------------- */
+let siteHealth = { ok: null, checkedAt: 0, msg: '未检测' };
+async function probeHost(host) {
+  const started = Date.now();
+  try {
+    const r = await request(host + '/', {
+      headers: { Referer: host + '/' },
+      timeout: 12000,
+    });
+    const html = r.body.toString('utf8');
+    const looksRight =
+      /module-poster-item|module-card-item|vod\/detail|花卷/.test(html);
+    return {
+      ok: r.status < 400 && looksRight,
+      status: r.status,
+      ms: Date.now() - started,
+      msg:
+        r.status >= 400
+          ? `站点返回 ${r.status}`
+          : looksRight
+            ? '站点正常'
+            : '能打开但不像花卷站（页面结构不对）',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      ms: Date.now() - started,
+      msg: '连不上：' + String(err && err.message ? err.message : err),
+    };
+  }
+}
+async function checkSiteHealth(force) {
+  const now = Date.now();
+  if (!force && siteHealth.checkedAt && now - siteHealth.checkedAt < 10 * 60 * 1000) {
+    return siteHealth;
+  }
+  const r = await probeHost(HOST);
+  siteHealth = { ...r, host: HOST, checkedAt: now };
+  if (!r.ok) console.error('[huajuan] 站点检测失败', HOST, r.msg);
+  return siteHealth;
 }
 
 function sendJson(res, obj, status = 200) {
@@ -812,7 +860,7 @@ async function handle(req, res) {
       color: Array.isArray(CONFIG.color) ? CONFIG.color : [],
     });
   }
-  if (req.method === 'GET' && (path === '/website' || path.startsWith('/website/'))) {
+  if (req.method === 'GET' && (path === '/website' || (path.startsWith('/website/') && path !== '/website/health'))) {
     const html = `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -828,14 +876,33 @@ button{margin-top:22px;width:100%;padding:13px;border:0;border-radius:10px;backg
 .tip{color:#9aa0a6;font-size:12px;line-height:1.6;margin-top:16px}
 </style></head><body>
 <h2>花卷源配置</h2>
-<div class="sub">填入网盘登录 cookie 后，详情页的网盘文件才能播放。cookie 只保存在本机，不上传。当前花卷源实际使用夸克 cookie，其余为预留。</div>
+<div class="sub">站点失效时在这里换新站地址；填入网盘 cookie 后详情页文件才能播放。配置只保存在本机，不上传。</div>
+<label>站点地址<span class="st" id="health">检测中…</span></label>
+<textarea id="siteHost" style="min-height:44px" placeholder="https://www.hjzhencai.top">${HOST}</textarea>
+<button onclick="testHost()" style="background:#1c1e24;border:1px solid #44474f">检测站点</button>
 ${PAN_FIELDS.map(([name,label,tip])=>`<label>${label}<span class="st">${cookieStatus(name)}</span></label><textarea id="${name}" placeholder="粘贴${label}（${tip}）"></textarea>`).join('')}
 <button onclick="save()">保存</button>
 <div id="msg"></div>
 <div class="tip">说明：留空保存不会清除已填的 cookie；要清除请填入单个空格后保存。保存后回到播放器，重新进入详情页即可。</div>
 <script>
+async function loadHealth(){
+  try{
+    const j=await (await fetch('/website/health')).json();
+    document.getElementById('health').textContent=(j.ok?'● 正常':'● 失效')+' '+j.msg+'（'+j.ms+'ms）';
+    document.getElementById('health').style.color=j.ok?'#c4eed0':'#f2b8b5';
+  }catch(e){ document.getElementById('health').textContent='检测失败'; }
+}
+async function testHost(){
+  const host=document.getElementById('siteHost').value.trim();
+  document.getElementById('msg').textContent='正在检测 '+host+' …';
+  const r=await fetch('/website/test-host',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host})});
+  const j=await r.json().catch(()=>({}));
+  document.getElementById('msg').textContent=j.msg||'检测失败';
+  document.getElementById('msg').style.color=j.ok?'#c4eed0':'#f2b8b5';
+}
+loadHealth();
 async function save(){
-  const body={}; for (const n of ['quark','uc','baidu']) body[n+'Cookie']=document.getElementById(n).value;
+  const body={siteHost:document.getElementById('siteHost').value.trim()}; for (const n of ['quark','uc','baidu']) body[n+'Cookie']=document.getElementById(n).value;
   const r=await fetch('/website/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const j=await r.json().catch(()=>({}));
   document.getElementById('msg').textContent=j.msg||'保存失败';
@@ -844,6 +911,28 @@ async function save(){
 </script></body></html>`;
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(html);
+  }
+  if (req.method === 'GET' && path === '/website/health') {
+    return sendJson(res, await checkSiteHealth(false));
+  }
+  if (req.method === 'POST' && path === '/website/test-host') {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    let body = {};
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    } catch (_) {}
+    let host = String(body.host || '').trim().replace(/\/+$/, '');
+    if (host && !/^https?:\/\//.test(host)) host = 'https://' + host;
+    if (!host) return sendJson(res, { ok: false, msg: '请先填站点地址' });
+    const r = await probeHost(host);
+    return sendJson(res, {
+      ...r,
+      host,
+      msg: r.ok
+        ? `新站可用（${r.ms}ms），点保存后立即生效`
+        : `新站不可用：${r.msg}`,
+    });
   }
   if (req.method === 'POST' && path === '/website/save') {
     const chunks = [];
@@ -859,11 +948,28 @@ async function save(){
       CONFIG.pans[name] = { ...(CONFIG.pans[name] || {}), cookie: v };
     };
     for (const [name] of PAN_FIELDS) apply(name, body[name + 'Cookie']);
+    let hostMsg = '';
+    if (typeof body.siteHost === 'string' && body.siteHost.trim()) {
+      let host = body.siteHost.trim().replace(/\/+$/, '');
+      if (!/^https?:\/\//.test(host)) host = 'https://' + host;
+      if (host !== HOST) {
+        const probe = await probeHost(host);
+        if (!probe.ok) {
+          return sendJson(res, {
+            ok: false,
+            msg: `新站检测未通过（${probe.msg}），未保存。先点「检测站点」确认可用再保存`,
+          });
+        }
+        HOST = host;
+        siteHealth = { ok: true, host: HOST, checkedAt: Date.now(), msg: '站点正常', ms: probe.ms, status: probe.status };
+        hostMsg = '，新站已生效';
+      }
+    }
     const persisted = saveUserConfig();
     return sendJson(res, {
       ok: true,
       msg: persisted
-        ? '已保存，重新进入详情页即可播放'
+        ? '已保存' + hostMsg + '，重新进入详情页即可播放'
         : '已保存到内存（本机文件写入失败，重启后需重填）',
     });
   }
@@ -970,9 +1076,23 @@ async function save(){
       if (action === 'play') return sendJson(res, await play(body, req));
       return sendJson(res, { code: 1, msg: `未知接口 ${action}` }, 404);
     } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      checkSiteHealth(true).catch(() => {});
       return sendJson(
         res,
-        { code: 1, msg: String(err && err.message ? err.message : err), list: [] },
+        {
+          code: 1,
+          msg,
+          class: CLASSES,
+          list: [
+            {
+              vod_id: 'site-down',
+              vod_name: `站点可能失效（${HOST}），到「设」配置换新站地址`,
+              vod_pic: '',
+              vod_remarks: msg,
+            },
+          ],
+        },
         200,
       );
     }
@@ -989,6 +1109,7 @@ async function start(config) {
         : config
       : {};
   loadUserConfig();
+  checkSiteHealth(true).catch(() => {});
   if (server) return server;
   const handler = (req, res) => {
     handle(req, res).catch((err) => {
