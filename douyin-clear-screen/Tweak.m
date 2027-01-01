@@ -358,3 +358,5 @@ static void DouyinClearScreenInit(void) {
         }
     });
 }
+
+// build trigger
