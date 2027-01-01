@@ -744,9 +744,6 @@ const PAN_FIELDS = [
   ['quark', '夸克 cookie', 'pan.quark.cn 登录后复制'],
   ['uc', 'UC cookie', 'drive.uc.cn 登录后复制'],
   ['baidu', '百度 cookie', 'pan.baidu.com 登录后复制'],
-  ['ali', '阿里 cookie', 'aliyundrive.com 登录后复制'],
-  ['115', '115 cookie', '115.com 登录后复制'],
-  ['xunlei', '迅雷 cookie', 'pan.xunlei.com 登录后复制'],
 ];
 function loadUserConfig() {
   try {
@@ -838,7 +835,7 @@ ${PAN_FIELDS.map(([name,label,tip])=>`<label>${label}<span class="st">${cookieSt
 <div class="tip">说明：留空保存不会清除已填的 cookie；要清除请填入单个空格后保存。保存后回到播放器，重新进入详情页即可。</div>
 <script>
 async function save(){
-  const body={}; for (const n of ['quark','uc','baidu','ali','115','xunlei']) body[n+'Cookie']=document.getElementById(n).value;
+  const body={}; for (const n of ['quark','uc','baidu']) body[n+'Cookie']=document.getElementById(n).value;
   const r=await fetch('/website/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const j=await r.json().catch(()=>({}));
   document.getElementById('msg').textContent=j.msg||'保存失败';
