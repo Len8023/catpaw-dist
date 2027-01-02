@@ -176,6 +176,23 @@ static void RefreshStatusBar(void) {
     UIViewController *vc = w.rootViewController;
     [vc setNeedsStatusBarAppearanceUpdate];
     [vc.childViewControllers makeObjectsPerformSelector:@selector(setNeedsStatusBarAppearanceUpdate)];
+    // 兜底1：旧式全局开关（抖音的 VC 子类可能重写了 prefersStatusBarHidden）
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [[UIApplication sharedApplication] setStatusBarHidden:gCleared
+                                            withAnimation:UIStatusBarAnimationFade];
+#pragma clang diagnostic pop
+    // 兜底2：直接藏状态栏窗口（iPad 上尤其有效）
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *win in ((UIWindowScene *)scene).windows) {
+            NSString *cls = NSStringFromClass([win class]);
+            if ([cls containsString:@"StatusBar"]) {
+                win.hidden = gCleared;
+                win.alpha = gCleared ? 0 : 1;
+            }
+        }
+    }
 }
 static void EnhanceVideoInView(UIView *view) {
     // 强制最高码率/分辨率 + 轻度色彩/锐化滤镜（运行时取 CIFilter，避免多链接框架）
@@ -221,7 +238,7 @@ static void ToggleClear(void) {
         gTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
                                                    repeats:YES
                                                      block:^(NSTimer *t) {
-            @try { if (gCleared) { ApplyClear(); EnhanceVideoInView(MainWindow()); } } @catch (NSException *e) {}
+            @try { if (gCleared) { ApplyClear(); RefreshStatusBar(); EnhanceVideoInView(MainWindow()); } } @catch (NSException *e) {}
         }];
     } else {
         [gTimer invalidate];
@@ -447,6 +464,11 @@ static BOOL swizzled_prefersStatusBarHidden(id self, SEL _cmd) {
     if (gCleared) return YES;
     return orig_prefersStatusBarHidden ? orig_prefersStatusBarHidden(self, _cmd) : NO;
 }
+static id (*orig_childForStatusBarHidden)(id, SEL);
+static id swizzled_childForStatusBarHidden(id self, SEL _cmd) {
+    if (gCleared) return nil;
+    return orig_childForStatusBarHidden ? orig_childForStatusBarHidden(self, _cmd) : nil;
+}
 static void swizzled_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewDidAppear) orig_viewDidAppear(self, _cmd, animated);
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -481,6 +503,12 @@ static void DouyinClearScreenInit(void) {
                 if (sm) {
                     orig_prefersStatusBarHidden = (void *)method_getImplementation(sm);
                     method_setImplementation(sm, (IMP)swizzled_prefersStatusBarHidden);
+                }
+                Method cm = class_getInstanceMethod([UIViewController class],
+                    @selector(childForStatusBarHidden));
+                if (cm) {
+                    orig_childForStatusBarHidden = (void *)method_getImplementation(cm);
+                    method_setImplementation(cm, (IMP)swizzled_childForStatusBarHidden);
                 }
             });
             InstallButton();
