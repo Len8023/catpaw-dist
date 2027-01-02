@@ -16,6 +16,7 @@ static UIView *gPanel = nil;
 static NSTimer *gAutoHideTimer = nil;
 static BOOL gButtonFaded = NO;
 static BOOL gTapInstalled = NO;
+static UIWindow *gCoverWindow = nil;
 
 static NSString *const kSizeKey = @"DCSButtonSize";
 static NSString *const kOpacityKey = @"DCSButtonOpacity";
@@ -192,6 +193,26 @@ static void RefreshStatusBar(void) {
                 win.alpha = gCleared ? 0 : 1;
             }
         }
+    }
+    // 兜底3：系统不让藏时（iPad 多任务等），用最高层级黑色条盖住状态栏区域
+    if (gCleared) {
+        UIWindow *mw = MainWindow();
+        CGFloat h = mw.safeAreaInsets.top;
+        if (h < 20) h = 50;
+        if (!gCoverWindow && mw.windowScene) {
+            gCoverWindow = [[UIWindow alloc] initWithWindowScene:mw.windowScene];
+            gCoverWindow.windowLevel = UIWindowLevelStatusBar + 1000;
+            gCoverWindow.backgroundColor = [UIColor blackColor];
+            gCoverWindow.userInteractionEnabled = NO;
+            gCoverWindow.rootViewController = [UIViewController new];
+            gCoverWindow.rootViewController.view.backgroundColor = [UIColor blackColor];
+        }
+        if (gCoverWindow) {
+            gCoverWindow.frame = CGRectMake(0, 0, mw.bounds.size.width, h);
+            gCoverWindow.hidden = NO;
+        }
+    } else if (gCoverWindow) {
+        gCoverWindow.hidden = YES;
     }
 }
 static void EnhanceVideoInView(UIView *view) {
