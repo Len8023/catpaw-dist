@@ -13,9 +13,22 @@ static BOOL gCleared = NO;
 static NSMutableSet<UIView *> *gHiddenViews = nil;
 static NSTimer *gTimer = nil;
 static UIView *gPanel = nil;
+static NSTimer *gAutoHideTimer = nil;
+static BOOL gButtonFaded = NO;
+static BOOL gTapInstalled = NO;
 
 static NSString *const kSizeKey = @"DCSButtonSize";
 static NSString *const kOpacityKey = @"DCSButtonOpacity";
+static NSString *const kAutoHideKey = @"DCSAutoHide";
+static NSString *const kEnhanceKey = @"DCSEnhance";
+static BOOL AutoHideEnabled(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:kAutoHideKey];
+    return v ? [v boolValue] : YES;
+}
+static BOOL EnhanceEnabled(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:kEnhanceKey];
+    return v ? [v boolValue] : YES;
+}
 
 static CGFloat ButtonSize(void) {
     CGFloat v = [[NSUserDefaults standardUserDefaults] floatForKey:kSizeKey];
@@ -138,28 +151,90 @@ static void ApplyButtonStyle(void) {
         gButton.clipsToBounds = NO;
     }
     gButton.center = center;
-    gButton.alpha = gCleared ? ButtonOpacity() * 0.55 : ButtonOpacity();
+    gButton.alpha = gButtonFaded ? 0 : (gCleared ? ButtonOpacity() * 0.55 : ButtonOpacity());
+    gButton.userInteractionEnabled = !gButtonFaded;
 }
 
+
+static void FadeButton(BOOL show) {
+    gButtonFaded = !show;
+    if (!gButton) return;
+    gButton.userInteractionEnabled = show;
+    [UIView animateWithDuration:0.45 animations:^{
+        gButton.alpha = show ? (gCleared ? ButtonOpacity() * 0.55 : ButtonOpacity()) : 0;
+    }];
+}
+static void ScheduleAutoHide(void) {
+    [gAutoHideTimer invalidate];
+    gAutoHideTimer = nil;
+    if (!gCleared || !AutoHideEnabled()) return;
+    gAutoHideTimer = [NSTimer scheduledTimerWithTimeInterval:2.5 repeats:NO
+        block:^(NSTimer *t) { @try { if (gCleared) FadeButton(NO); } @catch (NSException *e) {} }];
+}
+static void RefreshStatusBar(void) {
+    UIWindow *w = MainWindow();
+    UIViewController *vc = w.rootViewController;
+    [vc setNeedsStatusBarAppearanceUpdate];
+    [vc.childViewControllers makeObjectsPerformSelector:@selector(setNeedsStatusBarAppearanceUpdate)];
+}
+static void EnhanceVideoInView(UIView *view) {
+    // 强制最高码率/分辨率 + 轻度色彩/锐化滤镜（运行时取 CIFilter，避免多链接框架）
+    NSMutableArray<CALayer *> *stack = [NSMutableArray arrayWithObject:view.layer];
+    while (stack.count) {
+        CALayer *layer = stack.lastObject;
+        [stack removeLastObject];
+        if ([layer isKindOfClass:[AVPlayerLayer class]]) {
+            AVPlayer *player = ((AVPlayerLayer *)layer).player;
+            AVPlayerItem *item = player.currentItem;
+            if (item) {
+                item.preferredPeakBitRate = EnhanceEnabled() ? 100000000 : 0;
+                if (@available(iOS 15.0, *)) {
+                    item.preferredMaximumResolution = EnhanceEnabled()
+                        ? CGSizeMake(3840, 2160) : CGSizeMake(0, 0);
+                }
+            }
+            if (EnhanceEnabled()) {
+                Class cif = NSClassFromString(@"CIFilter");
+                id color = [cif filterWithName:@"CIColorControls"];
+                [color setValue:@1.18 forKey:@"inputSaturation"];
+                [color setValue:@1.06 forKey:@"inputContrast"];
+                [color setValue:@0.01 forKey:@"inputBrightness"];
+                id sharp = [cif filterWithName:@"CISharpenLuminance"];
+                [sharp setValue:@0.6 forKey:@"inputSharpness"];
+                layer.filters = (color && sharp) ? @[color, sharp] : nil;
+            } else {
+                layer.filters = nil;
+            }
+        }
+        [stack addObjectsFromArray:layer.sublayers ?: @[]];
+    }
+}
 static void ToggleClear(void) {
     gCleared = !gCleared;
+    gButtonFaded = NO;
     ApplyButtonStyle();
+    RefreshStatusBar();
     if (gCleared) {
         ApplyClear();
+        ScheduleAutoHide();
         [gTimer invalidate];
         gTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
                                                    repeats:YES
                                                      block:^(NSTimer *t) {
-            @try { if (gCleared) ApplyClear(); } @catch (NSException *e) {}
+            @try { if (gCleared) { ApplyClear(); EnhanceVideoInView(MainWindow()); } } @catch (NSException *e) {}
         }];
     } else {
         [gTimer invalidate];
         gTimer = nil;
+        [gAutoHideTimer invalidate];
+        gAutoHideTimer = nil;
+        FadeButton(YES);
         RestoreAll();
+        EnhanceVideoInView(MainWindow());
     }
 }
 
-@interface DCSController : NSObject <UIImagePickerControllerDelegate, UINavigationControllerDelegate>
+@interface DCSController : NSObject <UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIGestureRecognizerDelegate>
 @end
 
 static DCSController *gController = nil;
@@ -179,6 +254,29 @@ static UILabel *PanelLabel(NSString *text, CGFloat y, CGFloat w) {
 }
 
 @implementation DCSController
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
+    return touch.view != gButton && ![touch.view isDescendantOfView:gPanel ?: gButton];
+}
+- (void)windowTap:(UITapGestureRecognizer *)g {
+    @try {
+        if (!gCleared || !AutoHideEnabled()) return;
+        if (gButtonFaded) { FadeButton(YES); ScheduleAutoHide(); }
+        else ScheduleAutoHide();
+    } @catch (NSException *e) {}
+}
+- (void)autoHideChanged:(UISwitch *)sw {
+    [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:kAutoHideKey];
+    if (!sw.on) { [gAutoHideTimer invalidate]; FadeButton(YES); }
+    else if (gCleared) ScheduleAutoHide();
+}
+- (void)enhanceChanged:(UISwitch *)sw {
+    [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:kEnhanceKey];
+    EnhanceVideoInView(MainWindow());
+}
 - (void)tap:(UIButton *)sender {
     @try { ToggleClear(); } @catch (NSException *e) { NSLog(@"[DCS] tap %@", e); }
 }
@@ -233,7 +331,7 @@ static UILabel *PanelLabel(NSString *text, CGFloat y, CGFloat w) {
     UIWindow *window = MainWindow();
     if (!window) return;
     CGFloat w = MIN((window.bounds).size.width - 48, 320);
-    CGFloat h = 330;
+    CGFloat h = 450;
     gPanel = [[UIView alloc] initWithFrame:CGRectMake(
         ((window.bounds).size.width - w) / 2,
         ((window.bounds).size.height - h) / 2, w, h)];
@@ -262,9 +360,23 @@ static UILabel *PanelLabel(NSString *text, CGFloat y, CGFloat w) {
     [opacity addTarget:self action:@selector(opacityChanged:) forControlEvents:UIControlEventValueChanged];
     [gPanel addSubview:opacity];
 
-    [gPanel addSubview:PanelLabel(@"按钮图片", 180, w)];
+
+    [gPanel addSubview:PanelLabel(@"清屏后图标自动隐藏（点屏幕显示）", 180, w)];
+    UISwitch *autoHide = [[UISwitch alloc] initWithFrame:CGRectMake(w - 68, 176, 52, 32)];
+    autoHide.on = AutoHideEnabled();
+    [autoHide addTarget:self action:@selector(autoHideChanged:) forControlEvents:UIControlEventValueChanged];
+    [gPanel addSubview:autoHide];
+
+    [gPanel addSubview:PanelLabel(@"画质增强（最高码率+色彩锐化）", 224, w)];
+    UISwitch *enhance = [[UISwitch alloc] initWithFrame:CGRectMake(w - 68, 220, 52, 32)];
+    enhance.on = EnhanceEnabled();
+    [enhance addTarget:self action:@selector(enhanceChanged:) forControlEvents:UIControlEventValueChanged];
+    [gPanel addSubview:enhance];
+
+    [gPanel addSubview:PanelLabel(@"按钮图片", 268, w)];
+
     UIButton *pick = [UIButton buttonWithType:UIButtonTypeSystem];
-    pick.frame = CGRectMake(16, 206, (w - 40) / 2, 42);
+    pick.frame = CGRectMake(16, 294, (w - 40) / 2, 42);
     [pick setTitle:@"从相册选图" forState:UIControlStateNormal];
     pick.backgroundColor = [UIColor colorWithRed:0.04 green:0.34 blue:0.82 alpha:1];
     [pick setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -273,7 +385,7 @@ static UILabel *PanelLabel(NSString *text, CGFloat y, CGFloat w) {
     [gPanel addSubview:pick];
 
     UIButton *remove = [UIButton buttonWithType:UIButtonTypeSystem];
-    remove.frame = CGRectMake(24 + (w - 40) / 2, 206, (w - 40) / 2, 42);
+    remove.frame = CGRectMake(24 + (w - 40) / 2, 294, (w - 40) / 2, 42);
     [remove setTitle:@"恢复文字" forState:UIControlStateNormal];
     remove.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
     [remove setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -319,9 +431,22 @@ static void InstallButton(void) {
     lp.minimumPressDuration = 0.5;
     [gButton addGestureRecognizer:lp];
     [window addSubview:gButton];
+    if (!gTapInstalled) {
+        gTapInstalled = YES;
+        UITapGestureRecognizer *wt = [[UITapGestureRecognizer alloc]
+            initWithTarget:gController action:@selector(windowTap:)];
+        wt.cancelsTouchesInView = NO;
+        wt.delegate = gController;
+        [window addGestureRecognizer:wt];
+    }
 }
 
 static void (*orig_viewDidAppear)(id, SEL, BOOL);
+static BOOL (*orig_prefersStatusBarHidden)(id, SEL);
+static BOOL swizzled_prefersStatusBarHidden(id self, SEL _cmd) {
+    if (gCleared) return YES;
+    return orig_prefersStatusBarHidden ? orig_prefersStatusBarHidden(self, _cmd) : NO;
+}
 static void swizzled_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewDidAppear) orig_viewDidAppear(self, _cmd, animated);
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -350,6 +475,12 @@ static void DouyinClearScreenInit(void) {
                 if (m) {
                     orig_viewDidAppear = (void *)method_getImplementation(m);
                     method_setImplementation(m, (IMP)swizzled_viewDidAppear);
+                }
+                Method sm = class_getInstanceMethod([UIViewController class],
+                    @selector(prefersStatusBarHidden));
+                if (sm) {
+                    orig_prefersStatusBarHidden = (void *)method_getImplementation(sm);
+                    method_setImplementation(sm, (IMP)swizzled_prefersStatusBarHidden);
                 }
             });
             InstallButton();
