@@ -210,18 +210,7 @@ static void EnhanceVideoInView(UIView *view) {
                         ? CGSizeMake(3840, 2160) : CGSizeMake(0, 0);
                 }
             }
-            if (EnhanceEnabled()) {
-                Class cif = NSClassFromString(@"CIFilter");
-                id color = [cif filterWithName:@"CIColorControls"];
-                [color setValue:@1.18 forKey:@"inputSaturation"];
-                [color setValue:@1.06 forKey:@"inputContrast"];
-                [color setValue:@0.01 forKey:@"inputBrightness"];
-                id sharp = [cif filterWithName:@"CISharpenLuminance"];
-                [sharp setValue:@0.6 forKey:@"inputSharpness"];
-                layer.filters = (color && sharp) ? @[color, sharp] : nil;
-            } else {
-                layer.filters = nil;
-            }
+            layer.filters = nil; // CIFilter 挂在 AVPlayerLayer 上会黑屏，已移除，只保留最高码率/分辨率
         }
         [stack addObjectsFromArray:layer.sublayers ?: @[]];
     }
@@ -384,7 +373,7 @@ static UILabel *PanelLabel(NSString *text, CGFloat y, CGFloat w) {
     [autoHide addTarget:self action:@selector(autoHideChanged:) forControlEvents:UIControlEventValueChanged];
     [gPanel addSubview:autoHide];
 
-    [gPanel addSubview:PanelLabel(@"画质增强（最高码率+色彩锐化）", 224, w)];
+    [gPanel addSubview:PanelLabel(@"画质增强（强制最高码率/分辨率）", 224, w)];
     UISwitch *enhance = [[UISwitch alloc] initWithFrame:CGRectMake(w - 68, 220, 52, 32)];
     enhance.on = EnhanceEnabled();
     [enhance addTarget:self action:@selector(enhanceChanged:) forControlEvents:UIControlEventValueChanged];
