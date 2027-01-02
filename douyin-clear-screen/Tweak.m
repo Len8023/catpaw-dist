@@ -76,8 +76,8 @@ static void HideInView(UIView *view, CGRect windowBounds) {
         }
         BOOL hasVideo = ViewContainsVideoLayer(sub);
         CGRect frame = [sub convertRect:sub.bounds toView:nil];
-        BOOL fullScreen = CGRectGetWidth(frame) >= CGRectGetWidth(windowBounds) * 0.9 &&
-                          CGRectGetHeight(frame) >= CGRectGetHeight(windowBounds) * 0.7;
+        BOOL fullScreen = (frame).size.width >= (windowBounds).size.width * 0.9 &&
+                          (frame).size.height >= (windowBounds).size.height * 0.7;
         if (!hasVideo && !fullScreen) {
             sub.hidden = YES;
             [gHiddenViews addObject:sub];
@@ -186,7 +186,7 @@ static UILabel *PanelLabel(NSString *text, CGFloat y, CGFloat w) {
     UIView *v = g.view;
     CGPoint t = [g translationInView:v.superview];
     v.center = CGPointMake(v.center.x + t.x, v.center.y + t.y);
-    [g setTranslation:CGPointZero inView:v.superview];
+    [g setTranslation:CGPointMake(0, 0) inView:v.superview];
 }
 - (void)longPress:(UILongPressGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateBegan) [self showPanel];
@@ -232,11 +232,11 @@ static UILabel *PanelLabel(NSString *text, CGFloat y, CGFloat w) {
     if (gPanel) { [self closePanel]; return; }
     UIWindow *window = MainWindow();
     if (!window) return;
-    CGFloat w = MIN(CGRectGetWidth(window.bounds) - 48, 320);
+    CGFloat w = MIN((window.bounds).size.width - 48, 320);
     CGFloat h = 330;
     gPanel = [[UIView alloc] initWithFrame:CGRectMake(
-        (CGRectGetWidth(window.bounds) - w) / 2,
-        (CGRectGetHeight(window.bounds) - h) / 2, w, h)];
+        ((window.bounds).size.width - w) / 2,
+        ((window.bounds).size.height - h) / 2, w, h)];
     gPanel.backgroundColor = [[UIColor colorWithWhite:0.09 alpha:1] colorWithAlphaComponent:0.96];
     gPanel.layer.cornerRadius = 16;
     gPanel.layer.borderWidth = 0.5;
@@ -306,8 +306,8 @@ static void InstallButton(void) {
     [gButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     gButton.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
     CGRect bounds = window.bounds;
-    gButton.center = CGPointMake(CGRectGetWidth(bounds) - 44,
-                                 CGRectGetHeight(bounds) * 0.42);
+    gButton.center = CGPointMake((bounds).size.width - 44,
+                                 (bounds).size.height * 0.42);
     ApplyButtonStyle();
     [gButton addTarget:gController action:@selector(tap:)
       forControlEvents:UIControlEventTouchUpInside];
@@ -358,5 +358,3 @@ static void DouyinClearScreenInit(void) {
         }
     });
 }
-
-// build trigger
